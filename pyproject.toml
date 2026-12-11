@@ -1,0 +1,20 @@
+[project]
+name = "lobster-sql-phase-1-changer"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Zaric, Jovan", email = "jovan.zaric@geis-group.de" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "dotenv>=0.9.9",
+    "playwright>=1.65.3",
+]
+
+[project.scripts]
+lobster-sql-phase-1-changer = "lobster_sql_phase_1_changer:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
