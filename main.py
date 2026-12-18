@@ -86,20 +86,65 @@ def log_failed_profile(
 
 
 # --------------------------------------------------------------------------------
-# Helpers
+# Checkers & Safeguards
 # --------------------------------------------------------------------------------
 
+def check_input_agent(
+    page: Page,
+    profile_name: str,
+    timeout: int = consts.POPUP_TIMEOUT_MS,
+) -> bool:
+    """Check whether the profile already uses Business Connector as the input agent.
 
-def match_server(csv_filename: Path, server_url: str) -> bool:
-    """Safeguard before runtime. Checks if the csv name is named like the server url"""
-    raw = server_url.strip().lower()
-    if not raw:
+    If already configured with Business Connector, logs the DB alias and config file
+    and returns True. Returns False if another input agent (e.g., Basic SQL) is used.
+    """
+    try:
+        input_agent_bc = page.get_by_role(
+            "tab", name="Settings for Cron: Business Connector"
+        )
+        input_agent_bc.wait_for(state="visible", timeout=timeout)
+
+        db_alias_value = page.get_by_role("combobox", name="Alias").input_value()
+        config_file_value = page.get_by_role(
+            "textbox", name="Config file:"
+        ).input_value()
+
+        logger.info(
+            f"Profile '{profile_name}' already uses Business Connector input agent "
+            f"(Alias: '{db_alias_value}', Config file: '{config_file_value}'). Skipping migration."
+        )
+        return True
+    except PWTimeoutError:
         return False
 
-    parsed = urlparse(raw if "://" in raw else f"//{raw}")
-    host = (parsed.hostname or raw).strip()
-    
-    return host == csv_filename.stem.lower()
+
+def match_server(profiles: list[dict[str, str]], server_url: str) -> bool:
+    """Check whether the first 10 profiles belong to the specified server."""
+
+    if not profiles or not server_url.strip():
+        return False
+
+    raw = server_url.strip().lower()
+    host = urlparse(raw if "://" in raw else f"//{raw}").hostname
+
+    if not host:
+        return False
+
+    # Check the first 10 rows of the CSV file's 'ProfileEditURL' column, if the hostname matches the server
+    for profile_row in profiles[:10]:
+        edit_url = profile_row.get("ProfileEditURL", "").strip()
+        edit_host = urlparse(edit_url if "://" in edit_url else f"//{edit_url}").hostname
+
+        if host != edit_host:
+            return False
+
+    return True
+
+
+# --------------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------------
 
 
 def determine_sql_property_target_dir(server_url: str) -> str:
@@ -125,6 +170,7 @@ def format_business_connector_sql_properties_file(
     profile_name: str,
     db_alias: str,
     statements: list[str],
+    sql_empty_value: str,
     line_ending: str = "\n",
     skip_on_at_placeholder: bool = consts.SKIP_PROFILES_WITH_SQL_PLACEHOLDERS,
 ) -> str:
@@ -167,6 +213,7 @@ def format_business_connector_sql_properties_file(
     for index, sql in enumerate(statements):
         normalized = sql.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
         normalized = convert_line_comments_to_block(normalized)
+        normalized = sanitize_latin1_text(normalized)
         normalized = placeholder_re.sub(fix_placeholder, quoted_re.sub(r"\2", normalized))
         sql_lines = normalized.split("\n")
 
@@ -179,8 +226,21 @@ def format_business_connector_sql_properties_file(
             ]
             continued_lines.append(sql_lines[-1])
             lines.append(f"select.{index}={line_ending.join(continued_lines)}")
+    
+    cleaned_empty_value = sql_empty_value.strip() if sql_empty_value else ""
+    if cleaned_empty_value:
+        lines.append("")
+        lines.append("# Dummy record when SQL statement returns no rows")
+        lines.append(f"empty.0={cleaned_empty_value}")
 
     return line_ending.join(lines)
+
+
+def sanitize_latin1_text(text: str) -> str:
+    """Replace common non-ISO-8859-1 characters with closest Latin-1/ASCII equivalents."""
+    for src, dst in consts.LATIN1_REPLACEMENTS.items():
+        text = text.replace(src, dst)
+    return text
 
 
 def convert_line_comments_to_block(sql: str) -> str:
@@ -250,83 +310,23 @@ def convert_line_comments_to_block(sql: str) -> str:
 
 
 def get_full_ace_sql(page: Page, editor_selector: str = "#editor") -> str:
-    """Scroll through a virtualized Ace editor and reconstruct the full SQL text."""
+    """Read the full SQL text straight from the Ace editor instance."""
     editor = page.locator(editor_selector)
     if editor.count() == 0:
         return ""
 
-    v_scrollbar = editor.locator(".ace_scrollbar-v").first
-
-    # Scroll vertical scrollbar back to top
-    v_scrollbar.evaluate(
-        "el => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); }"
+    text = editor.evaluate(
+        """(el) => {
+            if (el.env && el.env.editor) return el.env.editor.getValue();
+            if (window.ace) return window.ace.edit(el).getValue();
+            return null;
+        }"""
     )
-    page.wait_for_timeout(100)
-
-    lines_by_num: dict[int, str] = {}
-
-    def capture_viewport() -> int:
-        pairs = editor.evaluate(
-            r"""(el) => {
-            const gutterCells = Array.from(el.querySelectorAll('.ace_gutter-layer .ace_gutter-cell'));
-            const lineEls = Array.from(el.querySelectorAll('.ace_text-layer .ace_line'));
-
-            const lineNumByTop = new Map();
-            for (const g of gutterCells) {
-                const match = (g.textContent || '').trim().match(/^\d+/);
-                if (match) {
-                    lineNumByTop.set(g.style.top, parseInt(match[0], 10));
-                }
-            }
-
-            return lineEls.map((lineEl, idx) => {
-                const lineNum = lineNumByTop.get(lineEl.style.top) ?? (idx + 1);
-                const text = (lineEl.textContent || '').replace(/\u00a0/g, ' ');
-                return [lineNum, text];
-            });
-        }"""
+    if text is None:
+        raise RuntimeError(
+            f"Could not access the Ace editor instance via '{editor_selector}'"
         )
-
-        before_count = len(lines_by_num)
-        for line_num, text in pairs:
-            lines_by_num.setdefault(line_num, text)
-        return len(lines_by_num) - before_count
-
-    box = editor.bounding_box()
-    if box:
-        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-
-    stagnant_steps = 0
-    while stagnant_steps < 3:
-        new_lines = capture_viewport()
-
-        scrolled = v_scrollbar.evaluate(
-            """(el) => {
-            const maxScroll = el.scrollHeight - el.clientHeight;
-            if (maxScroll <= 0 || el.scrollTop >= maxScroll) {
-                return false;
-            }
-            const step = Math.max(Math.floor(el.clientHeight * 0.75), 120);
-            el.scrollTop = Math.min(el.scrollTop + step, maxScroll);
-            el.dispatchEvent(new Event('scroll'));
-            return true;
-        }"""
-        )
-
-        if not scrolled:
-            page.mouse.wheel(0, 400)
-
-        page.wait_for_timeout(120)
-        added_after_scroll = capture_viewport()
-
-        if added_after_scroll == 0 and (not scrolled or new_lines == 0):
-            stagnant_steps += 1
-        elif added_after_scroll == 0:
-            stagnant_steps += 1
-        else:
-            stagnant_steps = 0
-
-    return "\n".join(lines_by_num[n] for n in sorted(lines_by_num))
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def to_lobster_config_path(
@@ -409,7 +409,7 @@ def perform_logout(page: Page, username: str) -> bool:
 def select_profile_tab(page: Page, tab_name: str = "Phase 1") -> None:
     """Click a Vaadin profile tab by name and wait for it to become selected."""
     tab = page.get_by_role("tab", name=tab_name)
-    tab.wait_for(state="visible", timeout=consts.STD_TIMEOUT_MS)
+    tab.wait_for(state="visible", timeout=consts.STD_HALF_TIMEOUT_MS)
     tab.click()
 
     page.locator("vaadin-tab[selected]").filter(has_text=tab_name).wait_for(
@@ -417,7 +417,7 @@ def select_profile_tab(page: Page, tab_name: str = "Phase 1") -> None:
     )
 
 
-def wait_for_profile_loaded(page: Page, timeout_ms: int = consts.STD_TIMEOUT_MS) -> bool:
+def wait_for_profile_loaded(page: Page, timeout_ms: int = consts.STD_HALF_TIMEOUT_MS) -> bool:
     """Confirm the profile UI actually rendered after navigation."""
     try:
         save_button = page.get_by_role("button", name="Save & backup & close")
@@ -437,12 +437,12 @@ def backup_and_save_profile(page: Page, changes_text: str) -> tuple[bool, str]:
         changes_textbox.fill(changes_text)
 
         page.get_by_role("button", name="Apply").click()
-        changes_textbox.wait_for(state="hidden", timeout=consts.STD_TIMEOUT_MS)
+        changes_textbox.wait_for(state="hidden", timeout=consts.STD_HALF_TIMEOUT_MS)
         return True, ""
     except PWTimeoutError:
         try:
             current_tab = page.get_by_role("tab", selected=True).first.inner_text(
-                timeout=consts.STD_TIMEOUT_MS
+                timeout=consts.STD_HALF_TIMEOUT_MS
             )
             warn_msg = (
                 f"Jumped to {current_tab} after trying to press 'Save & backup & close'"
@@ -467,6 +467,7 @@ def change_node_delimiter(page: Page) -> bool:
         select_profile_tab(page, "Phase 3")
     except Exception:
         logger.exception("Could not switch to Phase 3")
+        return False
     try:
         page.get_by_role("button", name="Menu").nth(1).click()
         page.get_by_role("option", name="Batch processing").click(timeout=consts.POPUP_TIMEOUT_MS)
@@ -491,6 +492,7 @@ def change_node_delimiter(page: Page) -> bool:
         )
         page.get_by_role("button", name="Yes").click()
         page.get_by_role("button", name="Close", exact=True).click()
+        page.wait_for_timeout(1000) # Wait for one second
         logger.info("Node delimiter has been successfully changed to ';'")
         return True
     except Exception:
@@ -505,14 +507,32 @@ def change_node_delimiter(page: Page) -> bool:
 # --------------------------------------------------------------------------------
 
 
+def get_basic_sql_replacement_value(
+    page: Page,
+    timeout_ms: int,
+) -> str:
+    """Return the replacement value for empty SQL result sets, or '' if unused."""
+    replacement_value_textbox = page.get_by_role("textbox", name="Replacement values:")
+    if replacement_value_textbox.count() == 0:
+        return ""
+    try:
+        replacement_value_textbox.wait_for(state="visible", timeout=timeout_ms)
+        return replacement_value_textbox.input_value().strip().replace(",", ";")
+    except PWTimeoutError:
+        return ""
+
+
 def get_current_basic_sql_params(page: Page) -> dict[str, str]:
     """Locate the DB alias and full SQL statement of the basic SQL input agent."""
     db_alias = page.get_by_role("textbox", name="DB alias:").input_value()
     sql_statement = get_full_ace_sql(page, "#editor")
+    # Check if profile uses empty result set for sql query
+    sql_empty_value = get_basic_sql_replacement_value(page, 3000)
 
     return {
         "DBAlias": db_alias,
         "SQLQuery": sql_statement,
+        "SQLReplacementValue": sql_empty_value
     }
 
 
@@ -521,7 +541,7 @@ def switch_to_business_connector(page: Page) -> bool:
     try:
         button_change_input_agent = page.get_by_role("button", name="Change input agent")
         button_change_input_agent.click(timeout=consts.POPUP_TIMEOUT_MS)
-        selector_business_connector = page.get_by_text("Business Connector")
+        selector_business_connector = page.get_by_text("Business Connector", exact=True)
         selector_business_connector.click(timeout=consts.POPUP_TIMEOUT_MS)
         page.get_by_role("button", name="Apply").click(timeout=consts.POPUP_TIMEOUT_MS)
         return True
@@ -536,13 +556,13 @@ def write_business_connector_properties_file(
     properties_filename: str,
     properties_content: str,
     target_dir: str | Path,
-    encoding: str = "utf-8",
+    encoding: str = "iso-8859-1",
 ) -> Path:
     """Write formatted Business Connector config content to a .properties file."""
     if not properties_filename or not properties_filename.strip():
         raise ValueError("properties_filename cannot be empty")
 
-    clean_name = Path(properties_filename.strip()).name
+    clean_name = Path(properties_filename.strip()).name.replace("*", "")
     if not clean_name.endswith(".properties"):
         clean_name = f"{clean_name}.properties"
 
@@ -550,7 +570,7 @@ def write_business_connector_properties_file(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     output_path = output_dir / clean_name
-    with open(output_path, "w", encoding=encoding, newline="") as f:
+    with open(output_path, "w", encoding=encoding, errors="backslashreplace", newline="") as f:
         f.write(properties_content)
 
     logger.info(f"Wrote Business Connector config to {output_path}")
@@ -568,6 +588,7 @@ def configure_business_connector(
     try:
         db_alias = basic_sql_params.get("DBAlias", "")
         sql_statement = basic_sql_params.get("SQLQuery", "")
+        sql_empty_value = basic_sql_params.get("SQLReplacementValue", "")
 
         # Validate/format before mutating UI or writing .properties files
         new_config_name = f"G{profile_name[1:]}.properties"
@@ -575,6 +596,7 @@ def configure_business_connector(
             profile_name,
             db_alias,
             [sql_statement],
+            sql_empty_value,
             skip_on_at_placeholder=skip_on_at_placeholder,
         )
 
@@ -586,10 +608,7 @@ def configure_business_connector(
         logger.info(f"Set DB alias to '{db_alias_combobox.input_value()}'")
 
         config_file_input = page.get_by_role("textbox", name="Config file:")
-        config_file_value = config_file_input.input_value()
-        
-        logger.info(f"Current config file is: {config_file_value}")
-        logger.info(f"Resolved target dir for the .properties files to {target_dir}")
+        # logger.info(f"Resolved target dir for the .properties files to {target_dir}")
 
         saved_config_path = write_business_connector_properties_file(
             new_config_name, formatted_config, target_dir
@@ -599,8 +618,8 @@ def configure_business_connector(
         config_file_input.fill(lobster_config_path)
         logger.info(f"Updated Config file input to: {lobster_config_path}")
 
-        page.get_by_role("button", name="Save", exact=True).click()
-        logger.info("Profile saved normally without backup!")
+        # page.get_by_role("button", name="Save", exact=True).click() # Disabled intermediate saving of profiles without backup
+        # logger.info("Profile saved normally without backup!")
         return True
     except SqlPlaceholderSkippedError:
         raise
@@ -628,6 +647,7 @@ def process_profiles(
     failed_count = 0
     failed_csv_name = f"{csv_filepath.stem}_Failed_Profiles.csv"
     target_dir = determine_sql_property_target_dir(consts.LOBSTER_URL)
+
     
     if not target_dir:
         logger.error(
@@ -673,13 +693,36 @@ def process_profiles(
                 continue
 
             select_profile_tab(page, "Phase 1")
-
-            logger.debug("Extracting current Basic SQL parameters...")
+            
+            # Check wether the profile already has business connector as the input agent, skip these profiles
+            if check_input_agent(page, profile_name, timeout=consts.POPUP_TIMEOUT_MS):
+                continue
+            
+            logger.info("Extracting current Basic SQL parameters...")
+            
             basic_sql_params = get_current_basic_sql_params(page)
             sql_statement = basic_sql_params.get("SQLQuery", "")
             db_alias = basic_sql_params.get('DBAlias', '')
+            sql_empty_value = basic_sql_params.get("SQLReplacementValue", "")
             
             logger.info(f"Found DB alias: {db_alias}")
+            logger.info("Found SQL Statement")
+            
+            # Check if SQL is 'select count(*) from pingtable' 
+            if sql_statement.strip().lower() == "select count(*) from pingtable":
+                logger.warning("SELECT count(*) FROM pingtable found... Ping this! Skipping profile for migration")
+                log_failed_profile(
+                    failed_csv_name,
+                    profile_name,
+                    "Skipped: Profile contains 'SELECT count(*) FROM pingtable'",
+                    profile_url,
+                )
+                failed_count += 1
+                continue
+            
+            if sql_empty_value:
+                logger.info(f"Found SQL empty replacement value (replaced ',' with ';'): {sql_empty_value}")
+            
             # Check DB Alias if it contains @
             if "@" in db_alias:
                 skip_msg = (
@@ -695,6 +738,7 @@ def process_profiles(
                 )
                 failed_count += 1
                 continue
+            
             # Check SQL Statement if it contains @
             if consts.SKIP_PROFILES_WITH_SQL_PLACEHOLDERS and "@" in sql_statement:
                 skip_msg = (
@@ -763,7 +807,7 @@ def process_profiles(
 
             logger.info("Trying to configure the business connector parameters")
             try:
-                configured = configure_business_connector(page, profile_name, basic_sql_params, target_dir, True )
+                configured = configure_business_connector(page, profile_name, basic_sql_params, target_dir, consts.SKIP_PROFILES_WITH_SQL_PLACEHOLDERS)
             except SqlPlaceholderSkippedError as skip_exc:
                 logger.warning(f"{skip_exc} Skipping profile...")
                 log_failed_profile(
@@ -814,7 +858,9 @@ def process_profiles(
                 )
                 failed_count += 1
                 continue
-
+            
+            logger.info("Profile backed up and saved successfully AFTER changes.")
+            
         except Exception as exc:
             logger.exception(
                 f"Unexpected error while processing profile '{profile_name}'. Skipping..."
@@ -832,7 +878,7 @@ def process_profiles(
 
 
 def run(
-    playwright: "Playwright",
+    playwright: Playwright,
     username: str,
     password: str,
     profiles: list[dict[str, str]],
@@ -841,24 +887,34 @@ def run(
     """Launch the browser, log in, process all profiles, and log out.
     Returns the number of failed/skipped profiles.
     """
-    if not match_server(csv_filepath, consts.LOBSTER_URL):
+    if not match_server(profiles, consts.LOBSTER_URL):
         logger.error(
-            f"CSV filename '{csv_filepath.stem}' does not match server URL '{consts.LOBSTER_URL}'. Please adjust the csv filename or server url"
+            f"Hostname mismatch: One or more of the first 10 profiles from {csv_filepath.name} do not match server '{consts.LOBSTER_URL}'."
         )
         return 0
     
     logged_out = False
     failed_count = len(profiles)
-    browser = playwright.firefox.launch(
-        headless=False,
-        args=[
-            "--disable-gpu",
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-background-networking",
-            "--mute-audio",
+    
+    # Run with the chromium browser (MS Edge)
+    
+    browser = playwright.chromium.launch(
+    channel="msedge",
+    headless=False,
+    args=[
+        "--disable-background-networking",
+        "--mute-audio",
         ],
     )
+    
+    # Run with the firefox browser (default)
+    # browser = playwright.firefox.launch(
+    #     headless=False,
+    #     args=[
+    #         "--disable-background-networking",
+    #         "--mute-audio",
+    #     ],
+    # )
 
     context = browser.new_context(
         ignore_https_errors=True, viewport={"width": 2560, "height": 1440}
@@ -876,7 +932,7 @@ def run(
             if logged_in and not logged_out:
                 logger.warning("Did not log out, retrying...")
                 perform_logout(page, username)
-        except Exception as ex:
+        except Exception as ex:  # noqa: BLE001
             logger.error(f"Retry logout also failed: {ex!s}")
         finally:
             try:

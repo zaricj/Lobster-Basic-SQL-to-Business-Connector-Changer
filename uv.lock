@@ -73,7 +73,7 @@ wheels = [
 [[package]]
 name = "lobster-sql-phase-1-changer"
 version = "0.1.0"
-source = { editable = "." }
+source = { virtual = "." }
 dependencies = [
     { name = "dotenv" },
     { name = "playwright" },

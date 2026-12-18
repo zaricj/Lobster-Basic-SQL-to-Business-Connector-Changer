@@ -19,8 +19,8 @@ def split_csv(input_file, number_of_parts, delimiter=";"):
     print(f"Splitting into {number_of_parts} parts")
     print(f"Rows per file: {rows_per_file}")
 
-    for part_no in range(number_of_parts):
-        start = part_no * rows_per_file
+    for batch_no in range(number_of_parts):
+        start = batch_no * rows_per_file
         end = start + rows_per_file
 
         chunk = rows[start:end]
@@ -29,7 +29,7 @@ def split_csv(input_file, number_of_parts, delimiter=";"):
             break
 
         output_file = input_file.with_name(
-            f"{input_file.stem}_part{part_no + 1}{input_file.suffix}"
+            f"{input_file.stem}-Batch{batch_no + 1}{input_file.suffix}"
         )
 
         with open(output_file, "w", encoding="utf-8", newline="") as f:
@@ -45,5 +45,5 @@ def split_csv(input_file, number_of_parts, delimiter=";"):
 
 
 if __name__ == "__main__":
-    csv_input_file = "data/NESIS002_FIBU.csv"
-    split_csv(input_file=csv_input_file, number_of_parts=5)
+    csv_input_file = "data/LOG/NESISNCT01-LOG.csv"
+    split_csv(input_file=csv_input_file, number_of_parts=8)
