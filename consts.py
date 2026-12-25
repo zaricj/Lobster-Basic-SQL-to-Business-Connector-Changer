@@ -8,11 +8,11 @@ ROOT_DIR: Path = Path(__file__).resolve().parent
 DATA_DIR: Path = ROOT_DIR / "data" / "ADMIN"
 LOG_DIR: Path = ROOT_DIR / "logs"
 
-LOBSTER_URL: str = "https://nesis002" #  IMPORTANT - Change before runtime!
+LOBSTER_URL: str = "https://nesis002"  #  IMPORTANT - Change before runtime!
 LOBSTER_SQL_REL_DIR: str = "./conf/SQL"
 
-ENV_FILEPATH: Path = ROOT_DIR / "env" / ".env" #  IMPORTANT - Change before runtime!
-CSV_FILENAME: Path = DATA_DIR / "nesis002-ADMIN-Batch1.csv" #  IMPORTANT - Change before runtime!
+ENV_FILEPATH: Path = ROOT_DIR / "env" / ".env"  #  IMPORTANT - Change before runtime!
+CSV_FILENAME: Path = DATA_DIR / "nesis002-ADMIN-Batch1.csv"  #  IMPORTANT - Change before runtime!
 LOG_FILE: Path = LOG_DIR / "main.log"
 
 STD_TIMEOUT_MS: int = 10000
@@ -37,3 +37,13 @@ LATIN1_REPLACEMENTS: dict[str, str] = {
     "\u201d": '"',  # right double quotation mark ”
     "\u00a0": " ",  # non-breaking space
 }
+
+BACKUP_BEFORE_CHANGE_TEXT: str = (
+    "Backup before automatic adjustment of the input agent in Phase 1. "
+    "Changing input agent from 'Basic SQL' to 'Business Connector'."
+)
+
+BACKUP_AFTER_CHANGE_TEXT: str = (
+    "Profile's input agent 'Basic SQL' has been successfully changed to "
+    "use the 'Business Connector' input agent"
+)
